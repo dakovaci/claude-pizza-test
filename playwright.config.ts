@@ -1,79 +1,63 @@
 import { defineConfig, devices } from '@playwright/test';
 
-/**
- * Read environment variables from file.
- * https://github.com/motdotla/dotenv
- */
-// import dotenv from 'dotenv';
-// import path from 'path';
-// dotenv.config({ path: path.resolve(__dirname, '.env') });
+const BASE_URL = process.env.BASE_URL ?? 'http://localhost:3000';
 
 /**
- * See https://playwright.dev/docs/test-configuration.
+ * See TEST_PLAN.md §3 for the reasoning behind this layout.
+ * https://playwright.dev/docs/test-configuration
  */
 export default defineConfig({
   testDir: './tests',
-  /* Run tests in files in parallel */
   fullyParallel: true,
-  /* Fail the build on CI if you accidentally left test.only in the source code. */
   forbidOnly: !!process.env.CI,
-  /* Retry on CI only */
   retries: process.env.CI ? 2 : 0,
-  /* Opt out of parallel tests on CI. */
   workers: process.env.CI ? 1 : undefined,
-  /* Reporter to use. See https://playwright.dev/docs/test-reporters */
-  reporter: 'html',
-  /* Shared settings for all the projects below. See https://playwright.dev/docs/api/class-testoptions. */
-  use: {
-    /* Base URL to use in actions like `await page.goto('')`. */
-    // baseURL: 'http://localhost:3000',
+  reporter: process.env.CI ? [['html', { open: 'never' }], ['github']] : 'html',
 
-    /* Collect trace when retrying the failed test. See https://playwright.dev/docs/trace-viewer */
+  use: {
+    baseURL: BASE_URL,
     trace: 'on-first-retry',
+    screenshot: 'only-on-failure',
   },
 
-  /* Configure projects for major browsers */
   projects: [
+    // API tests: no browser, uses the `request` fixture.
     {
-      name: 'chromium',
+      name: 'api',
+      testMatch: 'api/**/*.spec.ts',
+    },
+
+    // Desktop browsers: UI, security, a11y. Mobile-only tests are left to the `mobile` project.
+    ...(['Desktop Chrome', 'Desktop Firefox', 'Desktop Safari'] as const).map((device, i) => ({
+      name: ['chromium', 'firefox', 'webkit'][i],
+      testMatch: ['ui/**/*.spec.ts', 'security/**/*.spec.ts', 'a11y/**/*.spec.ts'],
+      grepInvert: /@mobile/,
+      use: { ...devices[device] },
+    })),
+
+    // Mobile layout checks: only tests tagged @mobile.
+    {
+      name: 'mobile',
+      testMatch: 'ui/**/*.spec.ts',
+      grep: /@mobile/,
+      use: { ...devices['Pixel 7'] },
+    },
+
+    // Visual regression: Chromium only, so screenshots stay consistent.
+    {
+      name: 'visual',
+      testMatch: 'visual/**/*.spec.ts',
       use: { ...devices['Desktop Chrome'] },
     },
-
-    {
-      name: 'firefox',
-      use: { ...devices['Desktop Firefox'] },
-    },
-
-    {
-      name: 'webkit',
-      use: { ...devices['Desktop Safari'] },
-    },
-
-    /* Test against mobile viewports. */
-    // {
-    //   name: 'Mobile Chrome',
-    //   use: { ...devices['Pixel 5'] },
-    // },
-    // {
-    //   name: 'Mobile Safari',
-    //   use: { ...devices['iPhone 12'] },
-    // },
-
-    /* Test against branded browsers. */
-    // {
-    //   name: 'Microsoft Edge',
-    //   use: { ...devices['Desktop Edge'], channel: 'msedge' },
-    // },
-    // {
-    //   name: 'Google Chrome',
-    //   use: { ...devices['Desktop Chrome'], channel: 'chrome' },
-    // },
   ],
 
-  /* Run your local dev server before starting the tests */
-  // webServer: {
-  //   command: 'npm run start',
-  //   url: 'http://localhost:3000',
-  //   reuseExistingServer: !process.env.CI,
-  // },
+  // Starts the app under test (../awesome-pizza) unless one is already running.
+  // In CI the workflow must check out awesome-pizza next to this repo first.
+  webServer: {
+    command: 'npm start',
+    cwd: process.env.APP_DIR ?? '../awesome-pizza',
+    url: BASE_URL,
+    reuseExistingServer: !process.env.CI,
+    timeout: 60_000,
+  },
 });

@@ -1,27 +1,157 @@
 name: Playwright Tests
+
+# TEST_PLAN.md §6:
+#   - Pull requests: typecheck, the `api` project and the @smoke UI tests on Chromium.
+#   - Pushes to main, nightly and manual runs: every project, each in its own job
+#     with its own fresh app server (the app keeps its data in memory, see §4).
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
+  schedule:
+    - cron: '0 2 * * *' # nightly, 02:00 UTC
+  workflow_dispatch:
+    inputs:
+      update_visual_baselines:
+        description: Regenerate the Linux visual baselines and upload them as an artifact
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The app under test. This is the commit the suite was written against
+  # (upstream branch `auth-section`). Bump it deliberately, together with any test changes.
+  APP_REPO: alexhddev/awesome-pizza
+  APP_REF: 8dab37b14afd81036e2cc315c34fa9e2c0e0252b
+
+defaults:
+  run:
+    # This repo is checked out next to the app, matching the local layout,
+    # so the config's default APP_DIR (../awesome-pizza) works unchanged.
+    working-directory: claude-pizza-test
+
 jobs:
-  test:
-    timeout-minutes: 60
+  pr:
+    name: PR checks (api + smoke)
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-node@v4
-      with:
-        node-version: lts/*
-    - name: Install dependencies
-      run: npm ci
-    - name: Install Playwright Browsers
-      run: npx playwright install --with-deps
-    - name: Run Playwright tests
-      run: npx playwright test
-    - uses: actions/upload-artifact@v4
-      if: ${{ !cancelled() }}
-      with:
-        name: playwright-report
-        path: playwright-report/
-        retention-days: 30
+      - uses: actions/checkout@v4
+        with:
+          path: claude-pizza-test
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          ref: ${{ env.APP_REF }}
+          path: awesome-pizza
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: |
+            claude-pizza-test/package-lock.json
+            awesome-pizza/package-lock.json
+      - name: Install test dependencies
+        run: npm ci
+      - name: Install app dependencies
+        run: npm ci
+        working-directory: awesome-pizza
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: API tests
+        run: npx playwright test --project=api
+      - name: Smoke UI tests
+        if: ${{ !cancelled() }}
+        run: npx playwright test --project=chromium --grep @smoke
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: playwright-report-pr
+          path: claude-pizza-test/playwright-report/
+          retention-days: 14
+
+  full:
+    name: Full suite (${{ matrix.project }})
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: api, browser: '' }
+          - { project: chromium, browser: chromium }
+          - { project: firefox, browser: firefox }
+          - { project: webkit, browser: webkit }
+          - { project: mobile, browser: chromium }
+          - { project: visual, browser: chromium }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: claude-pizza-test
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          ref: ${{ env.APP_REF }}
+          path: awesome-pizza
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: |
+            claude-pizza-test/package-lock.json
+            awesome-pizza/package-lock.json
+      - name: Install test dependencies
+        run: npm ci
+      - name: Install app dependencies
+        run: npm ci
+        working-directory: awesome-pizza
+      - name: Typecheck
+        if: matrix.project == 'api'
+        run: npm run typecheck
+      - name: Install ${{ matrix.browser }}
+        if: matrix.browser != ''
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+
+      # Visual baselines are per platform. Until `-linux` baselines are committed,
+      # the visual job is skipped with a notice instead of failing every run.
+      - name: Check for Linux visual baselines
+        id: baselines
+        if: matrix.project == 'visual'
+        run: |
+          if ls tests/visual/*-snapshots/*-linux.png >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Visual tests skipped::No -linux baselines yet. Run this workflow manually with 'update_visual_baselines' ticked, then commit the files from the visual-baselines-linux artifact."
+          fi
+
+      - name: Update visual baselines
+        if: matrix.project == 'visual' && inputs.update_visual_baselines
+        run: npx playwright test --project=visual --update-snapshots
+      - uses: actions/upload-artifact@v4
+        if: matrix.project == 'visual' && inputs.update_visual_baselines
+        with:
+          name: visual-baselines-linux
+          path: claude-pizza-test/tests/visual/*-snapshots/*-linux.png
+
+      - name: Run tests
+        if: >-
+          matrix.project != 'visual' ||
+          (steps.baselines.outputs.present == 'true' && !inputs.update_visual_baselines)
+        run: npx playwright test --project=${{ matrix.project }}
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: playwright-report-${{ matrix.project }}
+          path: claude-pizza-test/playwright-report/
+          if-no-files-found: ignore
+          retention-days: 30
